@@ -17,28 +17,48 @@ arranca con todas esperando (`RB1,p`) y se vuelve a parar al terminar. Al
 salir se restaura el periodo. No se usa la puerta (RV3): se comprobó que,
 una vez abierta, `RV3,0` no detenía los pulsos.
 
-Cada toma se valida antes de guardarla (ver `validate_take`): si alguna cámara
-no tiene exactamente los mismos pulsos que las demás, o falta alguno, los
-vídeos llevan NO_VALIDA en el nombre y el script termina con código 2. Las
-tomas válidas incluyen un .csv con el instante de cada fotograma.
+Los fotogramas se escriben en disco mientras se graba, en crudo (Bayer de 8
+bits, sin comprimir), así que la duración la limita el disco y no la RAM. Son
+unos 1.2GB/s con 4 cámaras a 1936x1216 y 125fps: 71GB por minuto. Cada toma
+es una carpeta nueva:
+
+    toma_<fecha>_<hora>/
+        <cámara>.raw             fotogramas seguidos, sin cabecera
+        <cámara>_fotogramas.csv  identificador y hora de cada fotograma
+        tiempos.csv              instante de cada pulso (solo tomas válidas)
+        toma.json                resolución, fps, exposición, validez...
+
+Se llama ..._EN_CURSO mientras se graba. Al terminar se valida (ver
+`validate_take`): si alguna cámara no tiene exactamente los mismos pulsos que
+las demás, o falta alguno, pasa a llamarse ..._NO_VALIDA y el script termina
+con código 2. Si el disco no da abasto, la toma se detiene y no es válida:
+nunca se descartan fotogramas en silencio.
+
+Para obtener vídeos .mp4 o imágenes .png, usa después raw_to_mp4.py.
 
 Uso:
     python hw_trigger_capture.py -d SEGUNDOS [--fps FPS] [--resolution WxH]
 """
 import argparse
 import csv
+import json
+import math
+import mmap
 import os
+import queue
 import re
+import shutil
 import socket
 import statistics
 import sys
+import threading
 import time
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-import cv2
+import numpy as np
 from vmbpy import Camera, Frame, FrameStatus, PixelFormat, Stream, VmbSystem
 
 from speed_test_capture import parse_resolution, set_resolution, wait_before_recording
@@ -48,9 +68,13 @@ STAGGER_S = 0.3
 # Margen para que lleguen los últimos fotogramas tras parar el reloj (en
 # pruebas, el último llegó a los ~14ms).
 DRAIN_S = 0.5
-# Verificado contra la conversión BGR8 nativa del SDK: con BayerRG2BGR los
-# canales rojo y azul salían intercambiados.
-BAYER_TO_BGR = cv2.COLOR_BayerBG2BGR
+# Bloque de escritura: múltiplo de 4096, como exige O_DIRECT, y del ancho de
+# franja del RAID (1MB).
+WRITE_BLOCK = 16 * 1024 * 1024
+# Segundos de grabación que caben en la cola de cada cámara para absorber
+# parones del disco. Si se llena, la toma se detiene.
+QUEUE_SECONDS = 4.0
+MAX_QUEUE_RAM_FRACTION = 0.5
 
 
 def cc320(cmd: str, ip: str, connect_timeout: float = 3.0, settle: float = 0.3) -> str:
@@ -189,19 +213,20 @@ def align_by_pulse(times: "dict[str, list[tuple[float, float]]]",
     return common, {cid: [d[n] for n in common] for cid, d in index.items()}
 
 
-def validate_take(results: "dict[str, Collector]", period_s: float) -> None:
+def validate_take(results: "dict[str, DiskRecorder]", period_s: float) -> None:
     """Lanza AlignmentError si la toma no sirve para estéreo: todas las
     cámaras deben tener exactamente los mismos pulsos, sin que falte ninguno
     entre el primero y el último."""
     for cid, res in results.items():
+        if res.error:
+            raise AlignmentError(f"{cid}: {res.error}")
         if res.incomplete:
             raise AlignmentError(f"{cid}: {res.incomplete} fotogramas incompletos")
     counts = {cid: len(res.frames) for cid, res in results.items()}
     if len(set(counts.values())) > 1:
         raise AlignmentError(f"distinto número de fotogramas por cámara: {counts}")
     common, keep = align_by_pulse(
-        {cid: [(t, tc) for t, _, tc in res.frames] for cid, res in results.items()},
-        period_s)
+        {cid: res.frames for cid, res in results.items()}, period_s)
     n = next(iter(counts.values()))
     if len(common) != n or any(k != list(range(n)) for k in keep.values()):
         raise AlignmentError("las cámaras no empezaron o terminaron en el mismo pulso")
@@ -210,19 +235,112 @@ def validate_take(results: "dict[str, Collector]", period_s: float) -> None:
         raise AlignmentError(f"faltan {missing} pulsos en mitad de la toma")
 
 
-class Collector:
-    def __init__(self):
-        self.frames = []  # (t_llegada, ndarray, t_cámara), tiempos en segundos
+class DiskRecorder:
+    """Recibe los fotogramas de una cámara y los escribe en disco desde un
+    hilo propio, para no frenar la recepción.
+
+    El .raw contiene los fotogramas uno detrás de otro, sin cabecera ni
+    relleno. Se escribe con O_DIRECT para que el ritmo sea constante: a través
+    de la caché del sistema habría parones al volcarla."""
+
+    def __init__(self, folder: Path, cam_id: str, frame_bytes: int,
+                 expected_frames: int, queue_frames: int):
+        self.frames = []  # (t_llegada, t_cámara) en segundos
         self.incomplete = 0
+        self.error = None
+        self.written = 0
+        self.max_queue = 0
+        self.slowest_write_s = 0.0
+        self._frame_bytes = frame_bytes
+        self._queue = queue.Queue(maxsize=queue_frames)
+        self._log = open(folder / f"{cam_id}_fotogramas.csv", "w", newline="")
+        self._fd = os.open(folder / f"{cam_id}.raw",
+                           os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_DIRECT, 0o664)
+        try:
+            # Reserva real de espacio: si no cabe, falla aquí y no a mitad.
+            os.posix_fallocate(self._fd, 0, frame_bytes * expected_frames)
+        except OSError:
+            os.close(self._fd)
+            self._log.close()
+            raise
+        self._thread = threading.Thread(target=self._run, name=f"disco-{cam_id}")
+        self._thread.start()
 
     def __call__(self, cam: Camera, stream: Stream, frame: Frame):
-        if frame.get_status() == FrameStatus.Complete:
-            self.frames.append((time.perf_counter(),
-                                frame.as_numpy_ndarray().copy(),
-                                frame.get_timestamp() / 1e9))
-        else:
+        arrival = time.perf_counter()
+        if frame.get_status() != FrameStatus.Complete:
             self.incomplete += 1
+        elif self.error is None:
+            item = (frame.as_numpy_ndarray().copy(), frame.get_id(),
+                    frame.get_timestamp() / 1e9, arrival)
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                self.error = ("el disco no ha podido seguir el ritmo de la "
+                              "cámara (cola llena)")
+            else:
+                self.frames.append((arrival, item[2]))
+                self.max_queue = max(self.max_queue, self._queue.qsize())
         cam.queue_frame(frame)
+
+    def _write(self, block: memoryview) -> None:
+        start = time.perf_counter()
+        n = os.write(self._fd, block)
+        if n != len(block):
+            raise OSError(f"escritura incompleta ({n} de {len(block)} bytes)")
+        self.slowest_write_s = max(self.slowest_write_s, time.perf_counter() - start)
+
+    def _run(self) -> None:
+        buffer = mmap.mmap(-1, WRITE_BLOCK)  # alineado a página, para O_DIRECT
+        view = memoryview(buffer)
+        array = np.frombuffer(buffer, np.uint8)
+        used = 0
+        log = csv.writer(self._log)
+        log.writerow(["fotograma", "id_camara", "t_camara_s", "t_llegada_s"])
+        while (item := self._queue.get()) is not None:
+            if self.error is not None and self.written < 0:
+                continue  # ya falló el disco: solo vaciar la cola
+            image, frame_id, t_cam, arrival = item
+            try:
+                data = image.reshape(-1)
+                if data.size != self._frame_bytes:
+                    raise OSError(f"fotograma de {data.size} bytes, se "
+                                  f"esperaban {self._frame_bytes}")
+                pos = 0
+                while pos < data.size:
+                    n = min(data.size - pos, WRITE_BLOCK - used)
+                    array[used:used + n] = data[pos:pos + n]
+                    used += n
+                    pos += n
+                    if used == WRITE_BLOCK:
+                        self._write(view)
+                        used = 0
+                log.writerow([self.written, frame_id, f"{t_cam:.9f}", f"{arrival:.6f}"])
+                self.written += 1
+            except OSError as e:
+                self.error = f"error al escribir en disco: {e}"
+                self.written = -1
+        try:
+            if self.written >= 0:
+                if used:
+                    padded = (used + 4095) // 4096 * 4096
+                    self._write(view[:padded])
+                os.ftruncate(self._fd, self.written * self._frame_bytes)
+                os.fsync(self._fd)
+            self._log.close()
+        except OSError as e:
+            self.error = f"error al cerrar el fichero: {e}"
+        finally:
+            os.close(self._fd)
+
+    def close(self) -> None:
+        """Escribe lo que quede en la cola y cierra. Llamar solo cuando la
+        cámara ya no entregue fotogramas."""
+        self._queue.put(None)
+        self._thread.join()
+        if self.error is None and self.written != len(self.frames):
+            self.error = (f"recibidos {len(self.frames)} fotogramas pero "
+                          f"escritos {self.written}")
 
 
 def configure(cam: Camera, exposure_us: float, resolution: Optional["tuple[int, int]"]) -> None:
@@ -303,18 +421,13 @@ def main() -> int:
                               "90%% del periodo de trigger ya programado en "
                               "el CC320 (margen de seguridad para no perder "
                               "disparos).")
-    parser.add_argument("--ram-fraction", type=float, default=0.6,
-                         help="fracción de la RAM disponible que se puede "
-                              "llenar de frames en crudo antes de cortar la "
-                              "captura por seguridad (default 0.6)")
-    parser.add_argument("-o", "--output", type=Path,
-                         default=Path(__file__).resolve().parent.parent / "captures" / "hwtrigger",
-                         help="carpeta de salida para los .mp4 (default "
-                              "captures/hwtrigger)")
-    parser.add_argument("--prefix", type=str, default=None,
-                         help="prefijo de los ficheros generados; si se repite, "
-                              "sobrescribe los anteriores (default "
-                              "'hwtrig_<fecha>_<hora>', distinto en cada toma)")
+    parser.add_argument("-o", "--output", type=Path, default=Path("/data"),
+                         help="carpeta donde crear la de la toma (default "
+                              "/data, el RAID 0). Necesita un disco capaz de "
+                              "sostener el ritmo de las cámaras.")
+    parser.add_argument("--prefix", type=str, default="toma",
+                         help="nombre de la toma; se le añaden fecha y hora, "
+                              "así que nunca sobrescribe otra (default 'toma')")
     parser.add_argument("--cc320-ip", default=os.environ.get("PREMOV_CC320_IP"),
                          help="IP del controlador CC320 (o variable de entorno "
                               "PREMOV_CC320_IP; ver .env.example)")
@@ -376,23 +489,30 @@ def main() -> int:
               f"(periodo {period_ms:.3f}ms).")
 
     exposure_us = args.exposure if args.exposure is not None else 0.9 * period_ms * 1000.0
-    args.output.mkdir(parents=True, exist_ok=True)
-    prefix = args.prefix or f"hwtrig_{datetime.now():%Y%m%d_%H%M%S}"
+    if not (args.output.is_dir() and os.access(args.output, os.W_OK)):
+        print(f"No se puede escribir en {args.output}. Indica otra carpeta con -o.",
+              file=sys.stderr)
+        return 1
+    started = datetime.now()
+    name = f"{args.prefix}_{started:%Y%m%d_%H%M%S}"
+    folder = args.output / f"{name}_EN_CURSO"
+    folder.mkdir()
 
     print(f"CC320: periodo programado {period_ms:.3f}ms ({configured_fps:.2f}fps), "
           f"exposición {exposure_us:.0f}us")
 
+    recorders = {}
+    dims = {}
+    exposures = {}
+    elapsed = 0.0
+    failure = None
     try:
         with VmbSystem.get_instance() as vmb:
             cams = [c for c in vmb.get_all_cameras() if "Simulator" not in c.get_name()]
             if not cams:
-                print("No hay cámaras físicas.", file=sys.stderr)
-                return 1
-
-            results = {c.get_id(): Collector() for c in cams}
-            dims = {}
-            ram_budget = int(available_ram_bytes() * args.ram_fraction)
-            stopped_early = False
+                raise RuntimeError("no hay cámaras físicas")
+            # Un segundo de más: el reloj se para algo después del plazo.
+            expected_frames = math.ceil((args.duration + 1.0) * configured_fps)
 
             with ExitStack() as stack:
                 opened = []
@@ -402,42 +522,54 @@ def main() -> int:
                     for cam in cams:
                         stack.enter_context(cam)
                         configure(cam, exposure_us, args.resolution)
-                        dims[cam.get_id()] = (cam.Width.get(), cam.Height.get())
-                        handler = results[cam.get_id()]
-                        cam.start_streaming(handler=handler, buffer_count=64)
+                        cid = cam.get_id()
+                        w, h = dims[cid] = (cam.Width.get(), cam.Height.get())
+                        exposures[cid] = cam.ExposureTime.get()
+                        queue_frames = max(8, int(min(
+                            QUEUE_SECONDS * configured_fps,
+                            available_ram_bytes() * MAX_QUEUE_RAM_FRACTION
+                            / len(cams) / (w * h))))
+                        recorders[cid] = DiskRecorder(folder, cid, w * h,
+                                                      expected_frames, queue_frames)
                         opened.append(cam)
-                        w, h = dims[cam.get_id()]
-                        print(f"{cam.get_id()}: armada (TriggerMode=On, Line0, "
+                        cam.start_streaming(handler=recorders[cid], buffer_count=64)
+                        print(f"{cid}: armada (TriggerMode=On, Line0, "
                               f"{w}x{h}, exposición {exposure_us:.0f}us)")
                         time.sleep(STAGGER_S)
 
-                    print(f"\nLas {len(opened)} cámaras armadas.")
+                    rate = sum(w * h for w, h in dims.values()) * configured_fps
+                    print(f"\nLas {len(opened)} cámaras armadas. Ritmo previsto "
+                          f"{rate / 1e9:.2f}GB/s, {rate * args.duration / 1e9:.1f}GB "
+                          f"en total.")
                     wait_before_recording(args.pause, args.delay, args.beep)
-                    early = sum(len(r.frames) + r.incomplete for r in results.values())
+                    early = sum(len(r.frames) + r.incomplete for r in recorders.values())
                     if early:
                         raise RuntimeError(f"han llegado {early} fotogramas con el "
                                            f"reloj del CC320 parado")
 
                     t_ready = time.perf_counter()
-                    print("Grabando: arranca el reloj del CC320...")
-                    set_trigger_period_ms(args.cc320_ip, period_ms, settle=0.1)
-
-                    deadline = t_ready + args.duration
-                    while time.perf_counter() < deadline:
-                        time.sleep(0.1)
-                        used = sum(len(r.frames) * dims[cid][0] * dims[cid][1]
-                                   for cid, r in results.items())
-                        if used >= ram_budget:
-                            stopped_early = True
-                            break
+                    print("Grabando: arranca el reloj del CC320 (Ctrl+C para "
+                          "terminar antes)...")
+                    try:
+                        set_trigger_period_ms(args.cc320_ip, period_ms, settle=0.1)
+                        deadline = t_ready + args.duration
+                        while time.perf_counter() < deadline:
+                            time.sleep(min(0.1, max(0.0, deadline - time.perf_counter())))
+                            if any(r.error for r in recorders.values()):
+                                print("!! Error de grabación: se detiene la toma.",
+                                      file=sys.stderr)
+                                break
+                    except KeyboardInterrupt:
+                        print("\nDetenida por el usuario.")
                     elapsed = time.perf_counter() - t_ready
                     stop_trigger_clock(args.cc320_ip)
-                    print("Fin: reloj del CC320 parado.")
+                    print("Fin: reloj del CC320 parado. Vaciando colas a disco...")
                     time.sleep(DRAIN_S)
                 finally:
                     # Se ejecuta pase lo que pase, para no dejar las cámaras
                     # atascadas en TriggerMode=On (rompería cualquier script
-                    # posterior que no use trigger) ni el CC320 sin su periodo.
+                    # posterior que no use trigger), los hilos de escritura
+                    # esperando ni el CC320 sin su periodo.
                     for cam in opened:
                         try:
                             cam.stop_streaming()
@@ -447,6 +579,8 @@ def main() -> int:
                             cam.TriggerMode.set("Off")
                         except Exception:
                             pass
+                    for rec in recorders.values():
+                        rec.close()
                     try:
                         set_trigger_period_ms(args.cc320_ip, period_ms)
                     except Exception as e:
@@ -454,68 +588,65 @@ def main() -> int:
                               f"({type(e).__name__}): su reloj puede seguir "
                               f"parado. Usa --fps en la próxima captura.",
                               file=sys.stderr)
-    except Exception as e:
-        print(f"Error durante la captura ({type(e).__name__}): {e}", file=sys.stderr)
-        return 1
-
-    if stopped_early:
-        print(f"\n!! Corte de seguridad por RAM tras {elapsed:.2f}s "
-              f"(pedidos {args.duration:.1f}s)")
+    except (Exception, KeyboardInterrupt) as e:
+        failure = f"{type(e).__name__}: {e}"
+        print(f"Error durante la captura ({failure})", file=sys.stderr)
+        if not any(rec.frames for rec in recorders.values()):
+            shutil.rmtree(folder)  # solo contiene ficheros vacíos de esta toma
+            return 1
 
     print(f"\n--- Resultado tras {elapsed:.2f}s a {configured_fps:.2f}fps "
           f"programados (esperado ~{elapsed * configured_fps:.0f} frames/cámara) ---")
-    for cid, res in results.items():
-        n = len(res.frames)
-        if n >= 2:
-            span = res.frames[-1][0] - res.frames[0][0]
-            fps_real = (n - 1) / span if span > 0 else 0
-            print(f"{cid}: {n} frames  fps_real={fps_real:.2f}")
-        else:
-            print(f"{cid}: {n} frames")
+    for cid, rec in recorders.items():
+        n = len(rec.frames)
+        span = rec.frames[-1][0] - rec.frames[0][0] if n >= 2 else 0
+        fps_real = (n - 1) / span if span > 0 else 0
+        print(f"{cid}: {n} frames  fps_real={fps_real:.2f}  cola máxima "
+              f"{rec.max_queue}  escritura más lenta {rec.slowest_write_s * 1000:.0f}ms")
 
-    valid = True
-    try:
-        validate_take(results, period_ms / 1000.0)
-    except AlignmentError as e:
-        valid = False
-        prefix += "_NO_VALIDA"
-        print(f"\n!! TOMA NO VÁLIDA: {e}.\n!! No la uses para estéreo: el "
-              f"fotograma N puede no ser el mismo instante en todas las cámaras.",
-              file=sys.stderr)
-    else:
-        spreads = [(max(ts) - min(ts)) * 1000 for ts in
-                   zip(*([fr[0] for fr in res.frames] for res in results.values()))]
-        print(f"\nTOMA VÁLIDA: {len(spreads)} pulsos, los mismos en las "
-              f"{len(results)} cámaras y sin huecos.\n"
-              f"  Diferencia de llegada en un mismo pulso: mediana "
-              f"{statistics.median(spreads):.2f} ms, máxima {max(spreads):.2f} ms")
+    if failure is None:
+        try:
+            validate_take(recorders, period_ms / 1000.0)
+        except AlignmentError as e:
+            failure = str(e)
+
+    info = {
+        "valida": failure is None,
+        "motivo_no_valida": failure,
+        "inicio": started.isoformat(timespec="seconds"),
+        "periodo_ms": period_ms,
+        "fps_programados": configured_fps,
+        "formato": "BayerRG8",
+        "camaras": {cid: {"ancho": dims[cid][0], "alto": dims[cid][1],
+                          "exposicion_us": exposures[cid],
+                          "fotogramas": max(rec.written, 0)}
+                    for cid, rec in recorders.items()},
+    }
+    if failure is None:
         # Instante de cada fotograma según el reloj de cada cámara, contado
         # desde su primer pulso (que es el mismo para todas).
-        csv_path = args.output / f"{prefix}_tiempos.csv"
-        with open(csv_path, "w", newline="") as f:
+        with open(folder / "tiempos.csv", "w", newline="") as f:
             out = csv.writer(f)
-            out.writerow(["fotograma"] + [f"t_s_{cid}" for cid in results])
-            for i, frs in enumerate(zip(*(res.frames for res in results.values()))):
-                out.writerow([i] + [f"{fr[2] - res.frames[0][2]:.6f}"
-                                    for fr, res in zip(frs, results.values())])
-        print(f"  Tiempos -> {csv_path}")
+            out.writerow(["fotograma"] + [f"t_s_{cid}" for cid in recorders])
+            for i, row in enumerate(zip(*(rec.frames for rec in recorders.values()))):
+                out.writerow([i] + [f"{t_cam - rec.frames[0][1]:.6f}" for (_, t_cam), rec
+                                    in zip(row, recorders.values())])
+    (folder / "toma.json").write_text(json.dumps(info, indent=2, ensure_ascii=False) + "\n")
+    folder = folder.rename(args.output / (name if failure is None else f"{name}_NO_VALIDA"))
 
-    print("\nEscribiendo .mp4 ...")
-    for cid, res in results.items():
-        if not res.frames:
-            continue
-        w, h = dims[cid]
-        span = res.frames[-1][0] - res.frames[0][0]
-        fps_video = max(1, round((len(res.frames) - 1) / span)) if span > 0 else 1
-        out_path = args.output / f"{prefix}_{cid}.mp4"
-        writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"),
-                                  fps_video, (w, h))
-        for _, raw, _ in res.frames:
-            writer.write(cv2.cvtColor(raw, BAYER_TO_BGR))
-        writer.release()
-        print(f"  {cid} -> {out_path}  ({len(res.frames)} frames @ {fps_video}fps)")
-
-    return 0 if valid else 2
+    if failure is not None:
+        print(f"\n!! TOMA NO VÁLIDA: {failure}.\n!! No la uses para estéreo: el "
+              f"fotograma N puede no ser el mismo instante en todas las cámaras.\n"
+              f"!! {folder}", file=sys.stderr)
+        return 2
+    spreads = [(max(ts) - min(ts)) * 1000 for ts in
+               zip(*([t for t, _ in rec.frames] for rec in recorders.values()))]
+    print(f"\nTOMA VÁLIDA: {len(spreads)} pulsos, los mismos en las "
+          f"{len(recorders)} cámaras y sin huecos.\n"
+          f"  Diferencia de llegada en un mismo pulso: mediana "
+          f"{statistics.median(spreads):.2f} ms, máxima {max(spreads):.2f} ms\n"
+          f"  {folder}")
+    return 0
 
 
 if __name__ == "__main__":
