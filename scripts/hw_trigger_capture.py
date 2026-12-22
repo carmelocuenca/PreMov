@@ -73,7 +73,7 @@ DRAIN_S = 0.5
 WRITE_BLOCK = 16 * 1024 * 1024
 # Segundos de grabación que caben en la cola de cada cámara para absorber
 # parones del disco. Si se llena, la toma se detiene.
-QUEUE_SECONDS = 4.0
+QUEUE_SECONDS = 10.0
 MAX_QUEUE_RAM_FRACTION = 0.5
 
 
