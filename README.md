@@ -4,7 +4,7 @@ Utilidades en Python para capturar vídeo simultáneo de 4 cámaras industriales
 Allied Vision Alvium 1800 U-240c (USB3 Vision), conectadas a través de una
 placa PCIe con hub USB3 de 4 puertos. Incluye captura en software a máxima
 velocidad y captura sincronizada por hardware mediante un controlador de
-disparo externo (Gardasoft CC320).
+disparo externo (Gardasoft CC320), con grabación continua en disco.
 
 ## Hardware necesario
 
@@ -16,7 +16,12 @@ disparo externo (Gardasoft CC320).
   completo, no hay reparto de ancho de banda entre ellas).
 - (Opcional, solo para captura sincronizada por hardware) un controlador
   Gardasoft CC320, con su salida de disparo cableada a la línea `Line0` de
-  cada cámara, y conectado a la misma red local que el equipo por Ethernet.
+  cada cámara, y conectado al equipo por Ethernet (directamente, por
+  ejemplo con un adaptador USB-Ethernet, o a través de la red local).
+- (Solo para captura sincronizada por hardware) un disco capaz de escribir
+  de forma sostenida unos 1.2GB/s, montado en `/data`. Probado con dos NVMe
+  de 2TB en RAID 0. Un RAID 0 no tiene redundancia: si falla un disco se
+  pierde todo, así que copia a otro sitio las tomas que quieras conservar.
 
 ## Software necesario
 
@@ -58,7 +63,16 @@ disparo externo (Gardasoft CC320).
    Cierra la sesión y vuelve a entrar (la pertenencia a un grupo nuevo
    no se aplica a una sesión ya abierta).
 
-4. **Comprobar que las cámaras se detectan.** Con las 4 cámaras conectadas
+4. **Ampliar la memoria USB del kernel.** El límite por defecto (16MB) no
+   basta para 4 cámaras a la vez: alguna falla al arrancar con errores
+   `VmbError` -33 o -22. Para subirlo a 1000MB, también tras reiniciar:
+   ```
+   echo 'w /sys/module/usbcore/parameters/usbfs_memory_mb - - - - 1000' | sudo tee /etc/tmpfiles.d/usbfs-memory.conf
+   sudo systemd-tmpfiles --create /etc/tmpfiles.d/usbfs-memory.conf
+   cat /sys/module/usbcore/parameters/usbfs_memory_mb   # debe mostrar 1000
+   ```
+
+5. **Comprobar que las cámaras se detectan.** Con las 4 cámaras conectadas
    al hub USB, ejecuta:
    ```
    /opt/VimbaX_<versión>/bin/ListCameras_VmbCPP
@@ -67,7 +81,7 @@ disparo externo (Gardasoft CC320).
    físicas (si solo ves "no transport layers were found", revisa el paso 2;
    si las ves pero fallan al abrir por permisos, revisa el paso 3).
 
-5. **Instalar conda, si el usuario que vas a usar no lo tiene ya.** Cada
+6. **Instalar conda, si el usuario que vas a usar no lo tiene ya.** Cada
    usuario del sistema necesita su propia instalación (conda vive en el
    `$HOME` de quien lo instala, no es compartido entre usuarios). Con
    Miniforge, de forma no interactiva:
@@ -77,38 +91,56 @@ disparo externo (Gardasoft CC320).
    bash Miniforge3-Linux-x86_64.sh -b -p "$HOME/miniforge3"
    source "$HOME/miniforge3/etc/profile.d/conda.sh"
    ```
-   La última línea (`source .../conda.sh`) hay que repetirla en cada
-   sesión nueva de terminal hasta que corras `conda init` o abras una
-   sesión de login completa (el instalador ya añade el bloque necesario a
-   `~/.bashrc` para sesiones interactivas futuras).
+   Con `-b` el instalador **no** modifica `~/.bashrc`. Para tener `conda`
+   disponible en las terminales nuevas, ejecuta una vez:
+   ```
+   conda init bash
+   ```
+   Si no, hay que repetir la línea `source .../conda.sh` en cada terminal.
 
-6. **Crear el entorno conda:**
+7. **Crear el entorno conda:**
    ```
    conda env create -f environment.yml
    conda activate PreMov
    ```
 
-7. **Instalar vmbpy** (las bindings de Python de VimbaX). Vienen dentro del
+8. **Instalar vmbpy** (las bindings de Python de VimbaX). Vienen dentro del
    propio SDK, no en PyPI — instala el wheel correspondiente a la versión
    instalada en el paso 2, con el entorno `PreMov` activo:
    ```
    pip install /opt/VimbaX_<versión>/api/python/vmbpy-*.whl
    ```
 
-8. **(Solo si usas el CC320)** copia `.env.example` a `.env` y ajusta la IP
-   a la de tu controlador:
+9. **(Solo si usas el CC320) Configurar la red.** El CC320 tiene una IP
+   fija (consultable en su pantalla; en esta instalación, `192.168.1.71`).
+   Si está conectado directamente a un adaptador de red del equipo, ese
+   adaptador necesita una IP fija de la misma subred. Busca su nombre con
+   `ip -br link` y créale una conexión:
    ```
-   cp .env.example .env
-   # edita .env con la IP real
-   export $(grep -v '^#' .env | xargs)
+   nmcli connection add type ethernet con-name cc320 ifname <adaptador> \
+     ipv4.method manual ipv4.addresses 192.168.1.10/24 \
+     ipv4.never-default yes ipv6.method disabled
+   nmcli connection up cc320
+   ping -c 3 192.168.1.71
    ```
+   `never-default` evita que el equipo intente salir a Internet por ahí.
 
-9. **Probar.** Con el entorno activado y `GENICAM_GENTL64_PATH` presente en
-   la sesión (`echo $GENICAM_GENTL64_PATH`):
-   ```
-   python scripts/capture_frames.py
-   ```
-   Debería generar un `.png` por cada cámara física en `captures/`.
+10. **(Solo si usas el CC320) Indicar su IP a los scripts.** Copia
+    `.env.example` a `.env` y ajústala:
+    ```
+    cp .env.example .env
+    # edita .env con la IP real
+    export $(grep -v '^#' .env | xargs)
+    ```
+    Los scripts no leen `.env` por su cuenta: repite la línea `export` en
+    cada terminal nueva, o pasa la IP con `--cc320-ip`.
+
+11. **Probar.** Con el entorno activado y `GENICAM_GENTL64_PATH` presente en
+    la sesión (`echo $GENICAM_GENTL64_PATH`):
+    ```
+    python scripts/capture_frames.py
+    ```
+    Debería generar un `.png` por cada cámara física en `captures/`.
 
 ## Cómo funciona
 
@@ -180,81 +212,136 @@ fotogramas todavía, así que no resta duración de grabación.
 
 El techo real medido de esta cámara es 128.64fps, así que un `--target-fps`
 cercano a ese valor (como 125) está muy próximo al límite pero debería
-cumplirse sin problema — esto es captura en software libre, sin relación
-con la no determinación que sí aparece al disparar las 4 cámaras a la vez
-por hardware a esa misma frecuencia (ver más abajo, CC320).
+cumplirse sin problema. Esta captura no sincroniza las cámaras entre sí:
+para estéreo usa `hw_trigger_capture.py` (ver más abajo).
 
 Incluye un guardia de seguridad de RAM: los fotogramas se acumulan sin
 comprimir en memoria mientras dura la captura (pueden ser varios GB/s con
 las 4 cámaras), así que si el uso llega al 60% de la RAM disponible
 (configurable con `--ram-fraction`) la captura se corta antes de forzar swap.
 
-### Captura sincronizada por hardware (CC320)
+### Captura sincronizada por hardware (`scripts/hw_trigger_capture.py`)
 
-Con el controlador Gardasoft CC320 generando los pulsos de disparo hacia
-`Line0` de cada cámara (la configuración del propio CC320 — periodo,
-anchura de pulso — se hace desde su interfaz web/teclado, no desde estos
-scripts):
+Es el script para grabar tomas de verdad: las 4 cámaras disparadas a la vez
+por el CC320, grabando en disco mientras se captura. El fotograma N de cada
+cámara corresponde al mismo pulso, y por tanto al mismo instante, que es lo
+que exige el estéreo. La duración (`-d`) es obligatoria:
+
+```
+# 60s con el fps ya programado en el CC320, a resolución máxima
+python scripts/hw_trigger_capture.py -d 60
+
+# para grabarte solo: espera a ENTER, cuenta atrás 5s y pita al empezar
+python scripts/hw_trigger_capture.py -d 60 -p -s 5 -b
+
+# exposición de 2ms: menos desenfoque de movimiento, pero exige más luz
+python scripts/hw_trigger_capture.py -d 60 -e 2000
+
+# otro fps, resolución recortada, nombre y carpeta de la toma
+python scripts/hw_trigger_capture.py -d 60 --fps 60 --resolution 1920x1080 \
+  --prefix marcha -o /otro/disco
+```
+
+**Sincronización.** Todas las salidas del CC320 comparten un reloj interno.
+El script lo para (`RB1,0`), arma las 4 cámaras, lo arranca con todas ya
+esperando (`RB1,<periodo>`) y lo vuelve a parar al terminar. Así todas
+reciben el mismo primer pulso y el mismo último. Al salir deja el reloj
+en marcha con el periodo de la toma (el que hubiera, o el pedido con
+`--fps`), y nunca guarda nada de forma permanente en el CC320 (`AW`). No se
+usa la puerta (`RV3`) porque se comprobó que, una vez abierta, `RV3,0` no
+detenía los pulsos.
+
+**Validación.** Al terminar comprueba que las 4 cámaras tengan exactamente
+los mismos pulsos y que no falte ninguno. Nunca descarta fotogramas en
+silencio: si algo falla, la toma se marca como no válida. El código de
+salida es 0 si la toma es válida, 2 si no lo es y 1 si hubo un error.
+
+**Fps y exposición.** Sin `--fps` usa el periodo programado en el CC320; con
+`--fps` lo cambia si no coincide. El periodo va en pasos de 0.1ms, así que
+el fps puede no ser exacto (pedir 60 da 59.88). La exposición por defecto es
+el 90% del periodo (7.2ms a 125fps); si no cabe en el periodo, las cámaras
+se saltan pulsos.
+
+#### Ficheros de una toma
+
+Cada toma es una carpeta nueva en `/data` (o en `-o DIR`):
+
+```
+toma_<fecha>_<hora>/
+    <cámara>.raw             fotogramas seguidos, Bayer de 8 bits sin cabecera
+    <cámara>_fotogramas.csv  identificador y hora de cada fotograma
+    tiempos.csv              instante de cada pulso (solo tomas válidas)
+    toma.json                resolución, fps, exposición, validez...
+```
+
+El nombre termina en `_EN_CURSO` mientras se graba y en `_NO_VALIDA` si la
+toma no supera la validación.
+
+**Empareja siempre las imágenes por número de fotograma, no por las horas de
+los `.csv`.** Esas horas vienen del reloj interno de cada cámara, y los
+relojes se van separando: unos 15ms tras 20 minutos.
+
+#### Espacio y rendimiento
+
+A 1936x1216 y 125fps, las 4 cámaras producen 1.18GB/s:
+
+| Duración | Espacio |
+|---|---|
+| 1 minuto | 71GB |
+| 5 minutos | 353GB |
+| 20 minutos | 1.41TB |
+
+El espacio se reserva antes de empezar: si la toma no cabe, el script falla
+en ese momento y no a mitad. La toma más larga probada es de 20 minutos, sin
+perder ningún fotograma.
+
+Cada cámara tiene una cola en RAM de 10 segundos para absorber parones del
+disco (se han medido de hasta 2.1s). Llenas, las 4 ocupan unos 12GB; con
+poca RAM libre se reducen solas. Si una cola se llena, la grabación se
+detiene y la toma no es válida. El resumen final muestra la cola máxima
+alcanzada (de 1250 fotogramas a 125fps) y la escritura más lenta.
+
+Tras borrar tomas grandes, y nunca mientras se graba, conviene avisar a los
+SSD del espacio liberado:
+
+```
+sudo fstrim -v /data
+```
+
+### Convertir una toma a vídeo o imágenes (`scripts/raw_to_mp4.py`)
+
+```
+# un .mp4 por cámara, dentro de la carpeta de la toma
+python scripts/raw_to_mp4.py /data/toma_20261222_120000
+
+# solo los fotogramas 0, 125 y 250 de cada cámara, en la subcarpeta png/
+python scripts/raw_to_mp4.py /data/toma_20261222_120000 --png 0 125 250
+```
+
+No modifica los `.raw`. Para medir (p.ej. estimar la pose) usa los `.png` o
+los `.raw`: el `.mp4` comprime con pérdida. Rechaza las tomas no válidas
+salvo que se indique `--force`.
+
+### Pruebas del disparo por hardware
+
+Scripts de diagnóstico, anteriores al método de sincronización descrito
+arriba. **No garantizan que las cámaras empiecen en el mismo pulso**, así que
+no sirven para grabar tomas de estéreo.
 
 - `scripts/hw_trigger_test.py` — prueba con **una sola cámara**: abre la
-  puerta del CC320 (arrancan los pulsos), captura N segundos y guarda cada
-  fotograma como PNG con su instante de llegada. Pide la IP del CC320 por
-  `--cc320-ip` o por la variable de entorno `PREMOV_CC320_IP`.
+  puerta del CC320, captura N segundos y guarda cada fotograma como PNG con
+  su instante de llegada. Los pulsos pueden seguir después de terminar.
   ```
   python scripts/hw_trigger_test.py -c DEV_1AB22C0C4403 -d 30
   ```
 
 - `scripts/hw_trigger_4cam.py` — las **4 cámaras a la vez**, en modo
   pasivo: no manda ningún comando al CC320 (asume que ya está disparando),
-  solo escucha y comprueba que las 4 reciben el mismo pulso sincronizadas
-  entre sí (reporta la desalineación en ms entre el primer fotograma
-  retenido de cada cámara).
+  solo escucha e informa de la desalineación en ms entre el primer
+  fotograma de cada cámara.
   ```
   python scripts/hw_trigger_4cam.py -d 30
   ```
-
-- `scripts/hw_trigger_capture.py` — las **4 cámaras a la vez**, con fps y
-  resolución configurables. Siempre **lee primero** (comando `ST`) el
-  periodo de trigger que el CC320 ya tiene programado:
-
-  - sin `--fps`, lo deja tal cual, y lo usa para calcular una exposición
-    segura por defecto (90% del periodo);
-  - con `--fps`, si ya coincide tampoco toca nada; si no coincide, lo
-    **reprograma** (comando `RB1,p` — manual CC320 sección 10.3 — un único
-    envío, sin guardarlo de forma permanente con `AW`) y vuelve a leer para
-    confirmar el cambio antes de capturar.
-
-  También abre/cierra la puerta del CC320 (`RV3,1` / `RV3,0`, un único
-  comando cada vez). En total, como mucho son 5 comandos por ejecución
-  (leer, programar, releer, abrir puerta, cerrar puerta) — nunca una
-  ráfaga de reconfiguraciones seguidas, que es lo que bloqueó el CC320 una
-  vez en este proyecto. La duración (`-d`) es obligatoria; fps y
-  resolución son opcionales:
-
-  ```
-  # usa el fps que ya esté programado en el CC320, resolución máxima
-  python scripts/hw_trigger_capture.py -d 5
-
-  # resolución recortada (más fps posibles)
-  python scripts/hw_trigger_capture.py -d 5 --resolution 1920x1080
-
-  # si el CC320 no está ya a 60fps, lo reprograma antes de capturar
-  python scripts/hw_trigger_capture.py -d 5 --fps 60
-
-  # para grabarte solo: espera a ENTER, cuenta atrás 5s y pita antes de
-  # abrir la puerta del CC320 (las cámaras ya están armadas en ese punto,
-  # no cuesta fotogramas: el CC320 todavía no dispara pulsos)
-  python scripts/hw_trigger_capture.py -d 5 -p -s 5 -b
-  ```
-
-  El periodo del CC320 se fija en pasos de 0.1ms, así que el fps real tras
-  programarlo puede no ser exacto (p.ej. pedir 60fps deja el CC320 a
-  59.88fps, el más cercano posible). El mensaje de confirmación muestra el
-  valor real aplicado.
-
-  Si hay un error (de red con el CC320, de cámara, lo que sea), el script
-  no intenta recuperarse ni reintentar: para limpiamente y muestra el tipo
-  de excepción y su mensaje.
 
 ### Comprobar visualmente la sincronización (`scripts/make_mosaic.py`)
 
@@ -265,18 +352,14 @@ apuntando las 4 cámaras a un cronómetro de milisegundos): en el mosaico se
 ve de un vistazo si las 4 marcan lo mismo o si alguna va desfasada.
 
 ```
-python scripts/make_mosaic.py \
-  captures/hwtrigger/hwtrig_<ID1>.mp4 \
-  captures/hwtrigger/hwtrig_<ID2>.mp4 \
-  captures/hwtrigger/hwtrig_<ID3>.mp4 \
-  captures/hwtrigger/hwtrig_<ID4>.mp4
+python scripts/make_mosaic.py /data/toma_20261222_120000/DEV_*.mp4
 ```
 
 Genera `mosaic_2x2.mp4` junto a los vídeos de entrada (o en `-o DIR` si se
 indica), más una copia reducida al 50% de cada vídeo individual
 (`half_<nombre>.mp4`). No depende de qué script haya generado los 4
-vídeos de entrada — sirve igual para los de `hw_trigger_capture.py` que
-para los de `speed_test_capture.py`.
+vídeos de entrada: sirve igual para los de `raw_to_mp4.py` que para los de
+`speed_test_capture.py`.
 
 ### Diagnóstico del bus USB (`scripts/probe_dropout_timing.py`,
 `scripts/probe_staggered_start.py`)
@@ -292,6 +375,7 @@ python scripts/probe_staggered_start.py -s 300
 
 ## Salida
 
-Todos los scripts escriben en `captures/<subcarpeta>/`, que no se versiona
-en git (son ficheros binarios pesados, no código — ver `.gitignore`). Cada
+`hw_trigger_capture.py` crea cada toma en `/data` (ver más arriba). Los
+demás scripts de captura escriben en `captures/<subcarpeta>/`, que no se
+versiona en git (son ficheros binarios pesados, no código; ver `.gitignore`). Cada
 ejecución crea la carpeta de salida si no existe.
